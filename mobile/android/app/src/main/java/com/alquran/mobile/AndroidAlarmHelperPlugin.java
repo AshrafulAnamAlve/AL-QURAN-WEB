@@ -1,6 +1,7 @@
 package com.alquran.mobile;
 
 import android.app.AlarmManager;
+import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -15,14 +16,17 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Native Android helper plugin to ensure 100% reliable real-time Waqt notifications
- * by managing Battery Optimization whitelist, Exact Alarms permissions, OEM autostart,
- * and high-priority AlarmManager.setAlarmClock() scheduling.
+ * by managing Battery Optimization whitelist, Exact Alarms permissions, Unused App Pause
+ * exemption, OEM autostart, WorkManager periodic replenishment, and AlarmManager.setAlarmClock().
  */
 @CapacitorPlugin(name = "AndroidAlarmHelper")
 public class AndroidAlarmHelperPlugin extends Plugin {
@@ -35,6 +39,7 @@ public class AndroidAlarmHelperPlugin extends Plugin {
     public void load() {
         super.load();
         activeInstance = this;
+        WaqtReplenishWorker.ensureScheduled(getContext());
         if (pendingTappedWaqt != null) {
             JSObject ret = new JSObject();
             ret.put("waqtName", pendingTappedWaqt);
@@ -44,7 +49,7 @@ public class AndroidAlarmHelperPlugin extends Plugin {
     }
 
     /**
-     * Broadcasts notification tap event to TypeScript listeners.
+     * Broadcasts notification tap event to TypeScript listeners (stores pending if app is launching).
      */
     public static void onNotificationTapped(String waqtName) {
         if (waqtName == null || waqtName.isEmpty()) return;
@@ -54,6 +59,18 @@ public class AndroidAlarmHelperPlugin extends Plugin {
             activeInstance.notifyListeners("waqtAlarmTapped", ret);
         } else {
             pendingTappedWaqt = waqtName;
+        }
+    }
+
+    /**
+     * Broadcasts live alarm fire event ONLY if the WebView is currently active (never stores stale tap).
+     */
+    public static void onAlarmFired(String waqtName) {
+        if (waqtName == null || waqtName.isEmpty()) return;
+        if (activeInstance != null) {
+            JSObject ret = new JSObject();
+            ret.put("waqtName", waqtName);
+            activeInstance.notifyListeners("waqtAlarmFired", ret);
         }
     }
 
@@ -69,30 +86,52 @@ public class AndroidAlarmHelperPlugin extends Plugin {
     }
 
     /**
-     * Schedules native Waqt alarms using AlarmManager.setAlarmClock()
-     * for guaranteed on-time delivery even in deep Doze mode.
+     * Schedules native Waqt alarms using AlarmManager.setAlarmClock(), stores WaqtConfig +
+     * cached API days for rolling 14-day + offline astronomical calculation, and ensures the
+     * 6-hourly WorkManager self-heal job is running.
      */
     @PluginMethod
     public void scheduleWaqtAlarms(PluginCall call) {
         try {
             JSArray alarmsArray = call.getArray("alarms");
-            if (alarmsArray == null) {
-                call.reject("alarms array is required");
-                return;
-            }
-
             List<WaqtAlarmScheduler.AlarmItem> list = new ArrayList<>();
-            for (int i = 0; i < alarmsArray.length(); i++) {
-                JSONObject obj = alarmsArray.getJSONObject(i);
-                int id = obj.getInt("id");
-                String name = obj.optString("name", "");
-                long triggerAtMillis = obj.getLong("time");
-                String title = obj.optString("title", "");
-                String body = obj.optString("body", "");
-                list.add(new WaqtAlarmScheduler.AlarmItem(id, name, triggerAtMillis, title, body));
+            if (alarmsArray != null) {
+                for (int i = 0; i < alarmsArray.length(); i++) {
+                    JSONObject obj = alarmsArray.getJSONObject(i);
+                    list.add(parseAlarmJson(obj));
+                }
             }
 
-            int scheduled = WaqtAlarmScheduler.scheduleAlarms(getContext(), list);
+            JSObject configObj = call.getObject("config");
+            WaqtAlarmScheduler.WaqtConfig config = configObj != null
+                    ? WaqtAlarmScheduler.WaqtConfig.fromJson(configObj)
+                    : null;
+
+            JSArray daysArray = call.getArray("days");
+            Map<String, List<WaqtAlarmScheduler.AlarmItem>> daysMap = null;
+            if (daysArray != null) {
+                daysMap = new HashMap<>();
+                for (int i = 0; i < daysArray.length(); i++) {
+                    JSONObject dayObj = daysArray.optJSONObject(i);
+                    if (dayObj == null) continue;
+                    String dateStr = dayObj.optString("date", "");
+                    JSONArray dayAlarms = dayObj.optJSONArray("alarms");
+                    if (!dateStr.isEmpty() && dayAlarms != null) {
+                        List<WaqtAlarmScheduler.AlarmItem> dayItems = new ArrayList<>();
+                        for (int j = 0; j < dayAlarms.length(); j++) {
+                            JSONObject aObj = dayAlarms.optJSONObject(j);
+                            if (aObj != null) dayItems.add(parseAlarmJson(aObj));
+                        }
+                        if (!dayItems.isEmpty()) {
+                            daysMap.put(dateStr, dayItems);
+                        }
+                    }
+                }
+            }
+
+            int scheduled = WaqtAlarmScheduler.scheduleAlarmsWithMetadata(getContext(), list, config, daysMap);
+            WaqtReplenishWorker.ensureScheduled(getContext());
+
             JSObject ret = new JSObject();
             ret.put("success", true);
             ret.put("count", scheduled);
@@ -103,12 +142,27 @@ public class AndroidAlarmHelperPlugin extends Plugin {
         }
     }
 
+    private static WaqtAlarmScheduler.AlarmItem parseAlarmJson(JSONObject obj) throws Exception {
+        int id = obj.getInt("id");
+        String name = obj.optString("name", "");
+        long triggerAtMillis = obj.getLong("time");
+        String title = obj.optString("title", "");
+        String body = obj.optString("body", "");
+        return new WaqtAlarmScheduler.AlarmItem(id, name, triggerAtMillis, title, body);
+    }
+
     /**
-     * Cancels all native Waqt alarms.
+     * Cancels all native Waqt alarms and marks alerts disabled in stored config.
      */
     @PluginMethod
     public void cancelWaqtAlarms(PluginCall call) {
         try {
+            WaqtAlarmScheduler.WaqtConfig cfg = WaqtAlarmScheduler.loadConfig(getContext());
+            if (cfg.configured) {
+                cfg.enabled = false;
+                cfg.autoPlayAdhan = false;
+                WaqtAlarmScheduler.saveConfig(getContext(), cfg);
+            }
             WaqtAlarmScheduler.cancelAllAlarms(getContext());
             JSObject ret = new JSObject();
             ret.put("success", true);
@@ -117,6 +171,20 @@ public class AndroidAlarmHelperPlugin extends Plugin {
             Log.e(TAG, "Error cancelling Waqt alarms", e);
             call.reject("Failed to cancel alarms: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Returns live diagnostics about armed AlarmManager schedules.
+     */
+    @PluginMethod
+    public void getScheduledAlarmsInfo(PluginCall call) {
+        WaqtAlarmScheduler.ScheduleStatus status = WaqtAlarmScheduler.getScheduleStatus(getContext());
+        JSObject ret = new JSObject();
+        ret.put("count", status.futureCount);
+        ret.put("nextTriggerAtMillis", status.nextTriggerAtMillis);
+        ret.put("nextWaqtName", status.nextWaqtName);
+        ret.put("alarmClockArmed", status.alarmClockArmed);
+        call.resolve(ret);
     }
 
     /**
@@ -136,6 +204,7 @@ public class AndroidAlarmHelperPlugin extends Plugin {
             intent.putExtra("waqt_title", title);
             intent.putExtra("waqt_body", body);
             intent.putExtra("scheduled_time", System.currentTimeMillis());
+            intent.putExtra("is_test", true);
 
             getContext().sendBroadcast(intent);
 
@@ -183,6 +252,83 @@ public class AndroidAlarmHelperPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("isIgnored", isIgnored);
         call.resolve(ret);
+    }
+
+    /**
+     * Checks whether Android 11+ "Pause app activity if unused" / permission auto-revoke is disabled.
+     */
+    @PluginMethod
+    public void isAutoRevokeWhitelisted(PluginCall call) {
+        Context context = getContext();
+        boolean isWhitelisted = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                isWhitelisted = context.getPackageManager().isAutoRevokeWhitelisted();
+            } catch (Exception ignored) {}
+        }
+        JSObject ret = new JSObject();
+        ret.put("isWhitelisted", isWhitelisted);
+        call.resolve(ret);
+    }
+
+    /**
+     * Opens Android Unused App Restrictions / App Info screen so the user can disable
+     * "Pause app activity if unused".
+     */
+    @PluginMethod
+    public void openUnusedAppSettings(PluginCall call) {
+        Context context = getContext();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Intent intent = new Intent(Intent.ACTION_AUTO_REVOKE_PERMISSIONS);
+                intent.setData(Uri.parse("package:" + context.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+                call.resolve();
+                return;
+            }
+        } catch (Exception ignored) {}
+        openAppSettingsInternal(context);
+        call.resolve();
+    }
+
+    /**
+     * Checks whether Android 14+ full-screen intent is permitted.
+     */
+    @PluginMethod
+    public void canUseFullScreenIntent(PluginCall call) {
+        boolean isGranted = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    isGranted = nm.canUseFullScreenIntent();
+                }
+            } catch (Exception ignored) {}
+        }
+        JSObject ret = new JSObject();
+        ret.put("isGranted", isGranted);
+        call.resolve(ret);
+    }
+
+    /**
+     * Opens Android 14+ full-screen intent settings.
+     */
+    @PluginMethod
+    public void openFullScreenIntentSettings(PluginCall call) {
+        Context context = getContext();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                intent.setData(Uri.parse("package:" + context.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+                call.resolve();
+                return;
+            }
+        } catch (Exception ignored) {}
+        openAppSettingsInternal(context);
+        call.resolve();
     }
 
     /**

@@ -633,6 +633,19 @@
                   <aq-icon [name]="prayerNotifications.isBatteryOptimizationIgnored() ? 'check' : 'alert'" [size]="12" />
                   {{ isBn() ? (prayerNotifications.isBatteryOptimizationIgnored() ? 'ব্যাটারি সেভার: আনরেস্ট্রিকটেড' : 'ব্যাটারি সেভার: অপ্টিমাইজড (বন্ধ করুন)') : (prayerNotifications.isBatteryOptimizationIgnored() ? 'Battery: Unrestricted' : 'Battery: Optimized (Tap to Disable)') }}
                 </span>
+                <span class="badge" [style.background]="prayerNotifications.isAutoRevokeWhitelisted() ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)'" [style.color]="prayerNotifications.isAutoRevokeWhitelisted() ? '#10b981' : '#f59e0b'" style="padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.25rem;">
+                  <aq-icon [name]="prayerNotifications.isAutoRevokeWhitelisted() ? 'check' : 'alert'" [size]="12" />
+                  {{ isBn() ? (prayerNotifications.isAutoRevokeWhitelisted() ? 'অব্যবহৃত অ্যাপ পজ: বন্ধ (সচল)' : 'অব্যবহৃত অ্যাপ পজ: চালু (বন্ধ করুন)') : (prayerNotifications.isAutoRevokeWhitelisted() ? 'Unused Pause: Off (Always Active)' : 'Unused Pause: On (Tap to Disable)') }}
+                </span>
+                @if (prayerNotifications.scheduledAlarmsCount() > 0) {
+                  <span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #10b981; padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.25rem;">
+                    <aq-icon name="clock" [size]="12" />
+                    {{ isBn() ? ('শিডিউলড অ্যালার্ম: ' + prayerNotifications.scheduledAlarmsCount() + 'টি') : ('Armed Alarms: ' + prayerNotifications.scheduledAlarmsCount()) }}
+                    @if (prayerNotifications.nextAlarmTriggerAt() > 0) {
+                      <span>&middot; {{ formatAlarmTime(prayerNotifications.nextAlarmTriggerAt()) }}</span>
+                    }
+                  </span>
+                }
               </div>
             </div>
             <div class="setting-row__control" style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
@@ -654,6 +667,16 @@
                 >
                   <aq-icon name="settings" [size]="14" />
                   <span>{{ isBn() ? 'ব্যাটারি অপ্টিমাইজেশন বন্ধ' : 'Disable Battery Saver' }}</span>
+                </button>
+              }
+              @if (!prayerNotifications.isAutoRevokeWhitelisted()) {
+                <button
+                  type="button"
+                  class="aq-btn aq-btn--primary aq-btn--sm"
+                  (click)="openUnusedAppSettings()"
+                >
+                  <aq-icon name="settings" [size]="14" />
+                  <span>{{ isBn() ? 'অব্যবহৃত পজ বন্ধ করুন' : 'Keep Active When Unused' }}</span>
                 </button>
               }
               <button

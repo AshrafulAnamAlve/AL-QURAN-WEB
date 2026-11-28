@@ -1,4 +1,6 @@
 import { Injectable, OnDestroy, computed, inject, signal } from '@angular/core';
+import { forkJoin, of } from 'rxjs';
+import { catchError } from 'rxjs/operators';
 import { AppError } from '../models/api-error';
 import { CalculationMethod, NextPrayer, PrayerCalculationSettings, PrayerDay, PrayerTime } from '../models/prayer';
 import { LocationService } from './location';
@@ -7,6 +9,22 @@ import { PrayerApiService } from './prayer-api';
 import { STORAGE_KEYS, StorageService } from './storage';
 
 export const CORE_PRAYER_KEYS = ['fajr', 'sunrise', 'dhuhr', 'asr', 'maghrib', 'isha'] as const;
+
+const PRAYER_CACHE_KEY = 'prayerTimetableCache';
+
+interface CachedPrayerTimetable {
+  signature: string;
+  days: PrayerDay[];
+  updatedAt: number;
+}
+
+/** Formats a Date as local YYYY-MM-DD (prevents UTC midnight shift in e.g. UTC+6 during Fajr). */
+export function formatLocalDateKey(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
 
 /**
  * Manages prayer timetables, calculation methods, school selection,
@@ -70,12 +88,22 @@ export class PrayerTimesService implements OnDestroy {
       const now = new Date();
       this.currentTime.set(now);
 
-      // Check for midnight rollover: if Gregorian date changes, refresh timings
-      const todayKey = now.toISOString().slice(0, 10);
+      // Check for midnight rollover: if local Gregorian date changes, refresh timings
+      const todayKey = formatLocalDateKey(now);
       if (this.loadedDateKey && this.loadedDateKey !== todayKey && !this._loading()) {
         this.loadTodayTimings();
       }
     }, 1000);
+  }
+
+  /** Ensures today's timetable is loaded when resuming from background or date change. */
+  ensureTodayLoaded(): void {
+    const todayKey = formatLocalDateKey(new Date());
+    if (this.loadedDateKey !== todayKey || !this._timetable()) {
+      if (!this._loading()) {
+        this.loadTodayTimings();
+      }
+    }
   }
 
   /** Fetches available calculation methods from the backend. */
@@ -88,14 +116,50 @@ export class PrayerTimesService implements OnDestroy {
     });
   }
 
+  private buildCacheSignature(lat: number, lng: number, methodId?: number, school?: number): string {
+    return `${lat.toFixed(2)}:${lng.toFixed(2)}:${methodId ?? 'def'}:${school ?? 'def'}`;
+  }
+
+  private hydrateFromCache(signature: string, dateStr: string): boolean {
+    const cached = this.storage.read<CachedPrayerTimetable | null>(PRAYER_CACHE_KEY, null);
+    if (!cached || cached.signature !== signature || !Array.isArray(cached.days)) {
+      return false;
+    }
+
+    const futureDays = cached.days
+      .filter((d): d is PrayerDay => Boolean(d && typeof d.date === 'string' && d.date >= dateStr))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const todayCached = futureDays.find((d) => d.date === dateStr);
+    if (todayCached) {
+      this._timetable.set(todayCached);
+      this.upcomingDays.set(futureDays);
+      this.loadedDateKey = dateStr;
+      return true;
+    }
+    return false;
+  }
+
+  private saveDaysToCache(signature: string, days: PrayerDay[]): void {
+    const valid = (days ?? []).filter((d): d is PrayerDay => Boolean(d && typeof d.date === 'string'));
+    if (valid.length === 0) return;
+    this.storage.write<CachedPrayerTimetable>(PRAYER_CACHE_KEY, {
+      signature,
+      days: valid,
+      updatedAt: Date.now(),
+    });
+  }
+
   /** Reloads prayer times for today using current location and calculation settings. */
   loadTodayTimings(): void {
     const loc = this.locationService.location();
     const settings = this._calculationSettings();
     const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10);
+    const dateStr = formatLocalDateKey(today);
+    const cacheSig = this.buildCacheSignature(loc.latitude, loc.longitude, settings.methodId, settings.school);
 
-    this._loading.set(true);
+    const hasCachedToday = this.hydrateFromCache(cacheSig, dateStr);
+
+    this._loading.set(!hasCachedToday);
     this._error.set(null);
 
     this.prayerApi
@@ -109,14 +173,21 @@ export class PrayerTimesService implements OnDestroy {
       .subscribe({
         next: (day) => {
           this._timetable.set(day);
-          this.loadedDateKey = dateStr;
           this._loading.set(false);
+          if (!day || typeof day.date !== 'string') {
+            return;
+          }
+          this.loadedDateKey = dateStr;
 
-          // Fetch upcoming days of current month for background alarm scheduling
+          // Fetch current month AND next month when remaining days in month are limited
+          // so cross-month boundaries (e.g. 28th-31st) always retain at least 30+ days.
           if (typeof this.prayerApi.getMonth === 'function') {
             const year = today.getFullYear();
             const month = today.getMonth() + 1;
-            this.prayerApi
+            const daysInMonth = new Date(year, month, 0).getDate();
+            const remainingInMonth = daysInMonth - today.getDate() + 1;
+
+            const currentMonth$ = this.prayerApi
               .getMonth({
                 latitude: loc.latitude,
                 longitude: loc.longitude,
@@ -125,26 +196,58 @@ export class PrayerTimesService implements OnDestroy {
                 method: settings.methodId,
                 school: settings.school,
               })
-              .subscribe({
-                next: (cal) => {
+              .pipe(catchError(() => of(null)));
+
+            const nextMonthDate = new Date(year, month, 1);
+            const nextMonth$ =
+              remainingInMonth < 20
+                ? this.prayerApi
+                    .getMonth({
+                      latitude: loc.latitude,
+                      longitude: loc.longitude,
+                      year: nextMonthDate.getFullYear(),
+                      month: nextMonthDate.getMonth() + 1,
+                      method: settings.methodId,
+                      school: settings.school,
+                    })
+                    .pipe(catchError(() => of(null)))
+                : of(null);
+
+            forkJoin([currentMonth$, nextMonth$]).subscribe({
+              next: ([curCal, nextCal]) => {
+                const mergedMap = new Map<string, PrayerDay>();
+                mergedMap.set(day.date, day);
+
+                for (const cal of [curCal, nextCal]) {
                   if (cal?.days) {
-                    const futureDays = cal.days.filter((d) => d.date >= dateStr);
-                    this.upcomingDays.set(futureDays);
-                  } else {
-                    this.upcomingDays.set([day]);
+                    for (const d of cal.days) {
+                      if (d && typeof d.date === 'string' && d.date >= dateStr) {
+                        mergedMap.set(d.date, d);
+                      }
+                    }
                   }
-                },
-                error: () => {
-                  // If calendar fetch fails, at least today is available
-                  this.upcomingDays.set([day]);
-                },
-              });
+                }
+
+                const futureDays = Array.from(mergedMap.values()).sort((a, b) =>
+                  a.date.localeCompare(b.date),
+                );
+                this.upcomingDays.set(futureDays);
+                this.saveDaysToCache(cacheSig, futureDays);
+              },
+              error: () => {
+                this.upcomingDays.set([day]);
+                this.saveDaysToCache(cacheSig, [day]);
+              },
+            });
           } else {
             this.upcomingDays.set([day]);
+            this.saveDaysToCache(cacheSig, [day]);
           }
         },
         error: (err: AppError) => {
-          this._error.set(err);
+          if (!hasCachedToday) {
+            this._error.set(err);
+          }
           this._loading.set(false);
         },
       });

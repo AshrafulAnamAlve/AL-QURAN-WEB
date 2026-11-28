@@ -80,12 +80,11 @@ jobs:
             ### Al-Quran Android Mobile Application v1.4.1 (.apk)
             
             #### 🌟 What's New in v1.4.1:
-            - **Tecno (HiOS) & Android 14 Deep-Sleep Optimization**: Hardware AlarmClock engine with unique Data URIs and Phone Master autostart integration for guaranteed real-time alerts.
-            - **10-Second Instant Verification Tool**: Built-in interactive test alarm in Settings allowing instant verification of screen wake and Adhan audio in deep sleep.
-            - **Stories of the 25 Prophets (কাসাসুল আম্বিয়া)**: Complete authentic biographies of all 25 Prophets with bilingual Bangla/English text and synchronized audio narration.
-            - **Deep-Sleep Screen Wake & Lockscreen Adhan**: Reliable background prayer alerts that light up the display and execute full-screen lock intent even in deep Doze mode.
-            - **Hardware Alarm Audio Stream**: Playback through `USAGE_ALARM` with DND bypass and 14-day advance auto-replenishment scheduler.
-            - **Balanced Mobile UI & Quick Actions**: Home screen 3x3 quick action pillars (Quran, Hadith, Prophets, Prayer, Qibla, Tasbih, Habits, Ruqyah, Mosques) and zero-blowout header navigation.
+            - **Offline Astronomical Engine & WorkManager Auto-Replenish**: On-device `PrayerTimeCalculator` and 6-hour `WaqtReplenishWorker` guarantee accurate prayer times and rolling 14-day alarm replenishment indefinitely offline.
+            - **Direct Boot & Full OS Recovery**: Hardware `AlarmClock` alarms survive reboots, time/timezone changes, exact-alarm permission grants, and screen sleep in Tecno HiOS & Android 14/15.
+            - **Settings Reliability Controls**: Added unused-app hibernation exemption shortcut, live Armed Alarms diagnostics counter, and 10-second instant deep-sleep verification test.
+            - **Updated Noor AI & 25 Prophets Stories**: Updated Gemini AI key across all platforms plus bilingual biographies and audio narration for all 25 Prophets.
+            - **Balanced Mobile UI & Quick Actions**: Home screen 3x3 quick action pillars and zero-blowout header navigation.
           draft: false
           prerelease: false
           files: mobile/android/app/build/outputs/apk/debug/AlQuran-Android.apk

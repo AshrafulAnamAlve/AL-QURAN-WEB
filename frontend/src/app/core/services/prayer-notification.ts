@@ -1,4 +1,5 @@
 import { Injectable, OnDestroy, computed, effect, inject, signal } from '@angular/core';
+import { App } from '@capacitor/app';
 import {
   ADHAN_VOICE_OPTIONS,
   AdhanModalState,
@@ -13,8 +14,13 @@ import { DesktopService } from './desktop';
 import { LanguageService } from './language';
 import { LocationService } from './location';
 import { LoggerService } from './logger';
-import { MobileHardwareService, PrayerAlarmItem } from './mobile-hardware.service';
-import { PrayerTimesService } from './prayer';
+import {
+  MobileHardwareService,
+  PrayerAlarmItem,
+  WaqtNativeConfig,
+  WaqtNativeDayPayload,
+} from './mobile-hardware.service';
+import { PrayerTimesService, formatLocalDateKey } from './prayer';
 import { STORAGE_KEYS, StorageService } from './storage';
 
 @Injectable({ providedIn: 'root' })
@@ -76,6 +82,12 @@ export class PrayerNotificationService implements OnDestroy {
   // Diagnostic state for Android background reliability
   readonly isExactAlarmGranted = signal<boolean>(true);
   readonly isBatteryOptimizationIgnored = signal<boolean>(true);
+  readonly isAutoRevokeWhitelisted = signal<boolean>(true);
+  readonly canUseFullScreenIntent = signal<boolean>(true);
+  readonly scheduledAlarmsCount = signal<number>(0);
+  readonly nextAlarmTriggerAt = signal<number>(0);
+  readonly nextAlarmWaqtName = signal<string>('');
+  readonly isAlarmClockArmed = signal<boolean>(false);
 
   // In-App Permission Prompt Modal State
   private readonly _showPermissionModal = signal<boolean>(false);
@@ -107,12 +119,17 @@ export class PrayerNotificationService implements OnDestroy {
       }
     }
 
-    // Automatically synchronize native mobile alarms whenever prayer times or settings change
+    // Automatically synchronize native mobile alarms whenever prayer times, location, method, or settings change
     effect(() => {
       const table = this.prayerTimes.timetable();
       const upcoming = this.prayerTimes.upcomingDays();
       const settings = this._settings();
-      if (table && this.mobileHardware.isNativeMobile()) {
+      const calc = this.prayerTimes.calculationSettings();
+      const loc = this.locationService.location();
+      if (this.mobileHardware.isNativeMobile() && (table || settings.enabled || settings.autoPlayAdhan)) {
+        void upcoming;
+        void calc;
+        void loc;
         this.rescheduleMobileAlarms();
       }
     });
@@ -145,20 +162,62 @@ export class PrayerNotificationService implements OnDestroy {
         this.openAdhanModal(prayerToOpen);
       }
     });
+
+    // Sync diagnostics, permissions, and alarms whenever the user returns to the app
+    try {
+      void App.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          this.handleAppResume();
+        }
+      });
+    } catch {
+      // Ignored in non-Capacitor web/test runs
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && this.mobileHardware.isNativeMobile()) {
+          this.handleAppResume();
+        }
+      });
+    }
+  }
+
+  private handleAppResume(): void {
+    if (!this.mobileHardware.isNativeMobile()) return;
+    this.prayerTimes.ensureTodayLoaded();
+    void this.mobileHardware.checkNotificationPermission().then((granted) => {
+      this._nativePermissionGranted.set(granted);
+      this._permission.set(granted ? 'granted' : 'denied');
+      if (granted) {
+        this.rescheduleMobileAlarms();
+      }
+    });
+    void this.refreshAndroidAlarmDiagnostics();
   }
 
   /**
-   * Refreshes Android Exact Alarm and Battery Optimization status
+   * Refreshes Android Exact Alarm, Battery Optimization, Unused App Pause, and active AlarmManager state
    */
   async refreshAndroidAlarmDiagnostics(): Promise<void> {
     if (!this.mobileHardware.isNativeMobile() || !this.mobileHardware.isAndroid()) return;
     try {
-      const [exactGranted, battIgnored] = await Promise.all([
-        this.mobileHardware.checkExactAlarmPermission(),
-        this.mobileHardware.isBatteryOptimizationIgnored(),
-      ]);
+      const [exactGranted, battIgnored, autoRevokeWhitelisted, fullScreenGranted, alarmInfo] =
+        await Promise.all([
+          this.mobileHardware.checkExactAlarmPermission(),
+          this.mobileHardware.isBatteryOptimizationIgnored(),
+          this.mobileHardware.isAutoRevokeWhitelisted(),
+          this.mobileHardware.canUseFullScreenIntent(),
+          this.mobileHardware.getScheduledAlarmsInfo(),
+        ]);
       this.isExactAlarmGranted.set(exactGranted);
       this.isBatteryOptimizationIgnored.set(battIgnored);
+      this.isAutoRevokeWhitelisted.set(autoRevokeWhitelisted);
+      this.canUseFullScreenIntent.set(fullScreenGranted);
+      this.scheduledAlarmsCount.set(alarmInfo.count);
+      this.nextAlarmTriggerAt.set(alarmInfo.nextTriggerAtMillis);
+      this.nextAlarmWaqtName.set(alarmInfo.nextWaqtName);
+      this.isAlarmClockArmed.set(alarmInfo.alarmClockArmed);
     } catch {
       // Non-critical diagnostics
     }
@@ -728,15 +787,43 @@ export class PrayerNotificationService implements OnDestroy {
     const settings = this._settings();
     // If both alerts and auto-play Adhan are disabled, clear all alarms
     if (!settings.enabled && !settings.autoPlayAdhan) {
-      void this.mobileHardware.cancelAllPrayerAlarms();
+      void this.mobileHardware.cancelAllPrayerAlarms().then(() => {
+        void this.refreshAndroidAlarmDiagnostics();
+      });
       return;
     }
 
     const loc = this.locationService.location();
-    const city = loc.city || loc.displayName || (this.language.isBn() ? 'আপনার এলাকা' : 'your area');
-
+    const calc = this.prayerTimes.calculationSettings();
+    const isBn = this.language.isBn();
     const todayTable = this.prayerTimes.timetable();
     const upcoming = this.prayerTimes.upcomingDays();
+
+    const timezoneId =
+      todayTable?.location?.timezone ||
+      (typeof Intl !== 'undefined' && Intl.DateTimeFormat
+        ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Dhaka'
+        : 'Asia/Dhaka');
+
+    const nativeConfig: WaqtNativeConfig = {
+      latitude: loc.latitude,
+      longitude: loc.longitude,
+      city: loc.city || loc.displayName || (isBn ? 'আপনার এলাকা' : 'Your Location'),
+      methodId: calc.methodId ?? todayTable?.method?.id ?? 1,
+      school: calc.school ?? (todayTable?.method?.school?.toLowerCase().includes('shafi') ? 0 : 1),
+      timezoneId,
+      isBn,
+      enabled: settings.enabled,
+      autoPlayAdhan: settings.autoPlayAdhan,
+      defaultMuted: settings.defaultMuted,
+      volume: settings.volume,
+      fajr: settings.fajr,
+      sunrise: settings.sunrise,
+      dhuhr: settings.dhuhr,
+      asr: settings.asr,
+      maghrib: settings.maghrib,
+      isha: settings.isha,
+    };
 
     const daysMap = new Map<string, PrayerDay>();
     if (todayTable) {
@@ -751,58 +838,70 @@ export class PrayerNotificationService implements OnDestroy {
     const sortedDays = Array.from(daysMap.values()).sort((a, b) => a.date.localeCompare(b.date));
     // Schedule up to 14 upcoming days ahead for robust offline and deep-sleep resilience
     const targetDays = sortedDays.slice(0, 14);
+    const cacheDays = sortedDays.slice(0, 45);
 
     const alarms: PrayerAlarmItem[] = [];
+    const nativeCacheDays: WaqtNativeDayPayload[] = [];
     const nowMs = Date.now();
 
     const prayerOrderMap: Record<string, number> = {
       fajr: 1,
-      dhuhr: 2,
-      asr: 3,
-      maghrib: 4,
-      isha: 5,
+      sunrise: 2,
+      dhuhr: 3,
+      asr: 4,
+      maghrib: 5,
+      isha: 6,
     };
 
-    for (let dayIdx = 0; dayIdx < targetDays.length; dayIdx++) {
-      const day = targetDays[dayIdx];
-      if (!day.times) continue;
+    const buildDayItems = (day: PrayerDay, dayIdx: number, filterFutureOnly: boolean) => {
+      const items: PrayerAlarmItem[] = [];
+      if (!day.times) return items;
 
+      const yearShort = (parseInt(day.date.slice(0, 4), 10) || 2026) % 100;
       const monthNumber = parseInt(day.date.slice(5, 7), 10) || 1;
       const dayNumber = parseInt(day.date.slice(8, 10), 10) || (dayIdx + 1);
 
       day.times
-        .filter((t) => t.isPrayer && t.at)
+        .filter((t) => (t.isPrayer || t.key.toLowerCase() === 'sunrise') && t.at)
         .forEach((t) => {
           const pKey = t.key.toLowerCase() as CorePrayerAlertKey;
-          if (settings[pKey] === false) return;
+          if (!settings[pKey]) return;
 
           const prayerDate = new Date(t.at!);
-          // Ensure we NEVER schedule any alarm in the past or immediately due (< 20s)
-          if (prayerDate.getTime() <= nowMs + 20000) return;
+          if (filterFutureOnly && prayerDate.getTime() <= nowMs + 20000) return;
 
           const pNum = prayerOrderMap[pKey] || 9;
-          // Deterministic unique 32-bit ID (Month*1000 + Day*10 + pNum)
-          const id = (monthNumber * 1000 + dayNumber * 10 + pNum) % 2147483647;
+          // Collision-free deterministic 32-bit ID across years & months (e.g. 2611281)
+          const id = (yearShort * 100000 + monthNumber * 1000 + dayNumber * 10 + pNum) % 2147483647;
 
           const time12h = this.prayerTimes.format12h(t.time, false);
           const time12hBn = this.prayerTimes.format12h(t.time, true);
 
           const isFajr = pKey === 'fajr';
+          const isSunrise = pKey === 'sunrise';
           const titleBn = isFajr
             ? `🕌 ফজরের ওয়াক্ত হয়েছে (${time12hBn})`
-            : `🕌 ${t.banglaName} নামাজের ওয়াক্ত হয়েছে (${time12hBn})`;
+            : isSunrise
+              ? `🌅 সূর্যোদয়ের সময় হয়েছে (${time12hBn})`
+              : `🕌 ${t.banglaName} নামাজের ওয়াক্ত হয়েছে (${time12hBn})`;
           const titleEn = isFajr
             ? `🕌 Fajr Prayer Time (${time12h})`
-            : `🕌 It is now time for ${t.name} prayer (${time12h})`;
+            : isSunrise
+              ? `🌅 Sunrise Time (${time12h})`
+              : `🕌 It is now time for ${t.name} prayer (${time12h})`;
 
           const bodyBn = isFajr
             ? `আস-সালাতু খাইরুম মিনান নাওম — ঘুম থেকে সালাত উত্তম। আযান শুনতে ট্যাপ করুন।`
-            : `হাইয়া আলাস-সালাহ — সালাতের দিকে আসুন। আযান শুনতে ট্যাপ করুন।`;
+            : isSunrise
+              ? `সূর্যোদয় হচ্ছে — ফজরের ওয়াক্ত শেষ।`
+              : `হাইয়া আলাস-সালাহ — সালাতের দিকে আসুন। আযান শুনতে ট্যাপ করুন।`;
           const bodyEn = isFajr
             ? `As-Salatu Khayrun Minan Nawm — Prayer is better than sleep. Tap to hear Adhan.`
-            : `Hayya 'Alas-Salah — Come to prayer. Tap to listen to Adhan.`;
+            : isSunrise
+              ? `Sunrise has begun — Fajr window has ended.`
+              : `Hayya 'Alas-Salah — Come to prayer. Tap to listen to Adhan.`;
 
-          alarms.push({
+          items.push({
             id,
             name: t.key,
             time: prayerDate,
@@ -812,9 +911,35 @@ export class PrayerNotificationService implements OnDestroy {
             bodyEn,
           });
         });
+      return items;
+    };
+
+    for (let dayIdx = 0; dayIdx < targetDays.length; dayIdx++) {
+      alarms.push(...buildDayItems(targetDays[dayIdx], dayIdx, true));
     }
 
-    void this.mobileHardware.schedulePrayerAlarms(alarms);
+    for (let dayIdx = 0; dayIdx < cacheDays.length; dayIdx++) {
+      const day = cacheDays[dayIdx];
+      const dayItems = buildDayItems(day, dayIdx, false);
+      if (dayItems.length > 0) {
+        nativeCacheDays.push({
+          date: day.date,
+          alarms: dayItems.map((p) => ({
+            id: p.id,
+            name: p.name,
+            time: p.time.getTime(),
+            title: isBn ? p.titleBn : p.titleEn,
+            body: isBn ? p.bodyBn : p.bodyEn,
+          })),
+        });
+      }
+    }
+
+    void this.mobileHardware
+      .schedulePrayerAlarms(alarms, nativeConfig, nativeCacheDays)
+      .then(() => {
+        void this.refreshAndroidAlarmDiagnostics();
+      });
   }
 
   /**
@@ -837,7 +962,7 @@ export class PrayerNotificationService implements OnDestroy {
     if (!table || table.times.length === 0) return;
 
     const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
+    const todayStr = formatLocalDateKey(now);
     const currentMs = now.getTime();
 
     for (const prayer of table.times) {

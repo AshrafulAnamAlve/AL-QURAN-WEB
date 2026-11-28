@@ -514,6 +514,27 @@ export class SettingsPage implements OnInit {
     await this.mobileHardware.openAutoStartSettings();
   }
 
+  async openUnusedAppSettings(): Promise<void> {
+    await this.mobileHardware.openUnusedAppSettings();
+    setTimeout(() => {
+      void this.prayerNotifications.refreshAndroidAlarmDiagnostics();
+    }, 1200);
+  }
+
+  formatAlarmTime(millis: number): string {
+    if (!millis || millis <= 0) return '';
+    try {
+      return new Intl.DateTimeFormat(this.isBn() ? 'bn-BD' : 'en-US', {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(new Date(millis));
+    } catch {
+      return new Date(millis).toLocaleString();
+    }
+  }
+
   readonly isDeepSleepTesting = signal<boolean>(false);
   readonly deepSleepCountdown = signal<number>(0);
 

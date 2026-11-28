@@ -4,7 +4,7 @@ import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
 import { CalculationMethod, PrayerDay, PrayerTime } from '../models/prayer';
 import { DEFAULT_LOCATION, LocationService } from './location';
 import { PrayerApiService } from './prayer-api';
-import { PrayerTimesService } from './prayer';
+import { PrayerTimesService, formatLocalDateKey } from './prayer';
 import { STORAGE_KEYS, StorageService } from './storage';
 
 describe('PrayerTimesService', () => {
@@ -236,5 +236,44 @@ describe('PrayerTimesService', () => {
     expect(prayerApi.getTimings).toHaveBeenCalledWith(
       expect.objectContaining({ school: 1 }),
     );
+  });
+
+  it('formatLocalDateKey uses local calendar date instead of UTC midnight shift', () => {
+    const localLateNight = new Date(2026, 10, 28, 0, 30, 0); // Nov 28 00:30 local
+    expect(formatLocalDateKey(localLateNight)).toBe('2026-11-28');
+  });
+
+  it('fetches both current and next month near month end and caches for offline fallback', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 10, 28, 10, 0, 0)); // Nov 28, 2026
+
+    const novDay: PrayerDay = { ...mockDay, date: '2026-11-28' };
+    const nov30: PrayerDay = { ...mockDay, date: '2026-11-30' };
+    const dec01: PrayerDay = { ...mockDay, date: '2026-12-01' };
+
+    const getMonthMock = vi.fn().mockImplementation((params: { year: number; month: number }) => {
+      if (params.month === 11) {
+        return of({ year: 2026, month: 11, location: mockDay.location, method: mockDay.method, days: [novDay, nov30], notice: '' });
+      }
+      return of({ year: 2026, month: 12, location: mockDay.location, method: mockDay.method, days: [dec01], notice: '' });
+    });
+
+    (prayerApi as any).getTimings.mockReturnValue(of(novDay));
+    (prayerApi as any).getMonth = getMonthMock;
+
+    service = TestBed.inject(PrayerTimesService);
+
+    expect(getMonthMock).toHaveBeenCalledWith(expect.objectContaining({ year: 2026, month: 11 }));
+    expect(getMonthMock).toHaveBeenCalledWith(expect.objectContaining({ year: 2026, month: 12 }));
+    expect(service.upcomingDays().map((d) => d.date)).toEqual(['2026-11-28', '2026-11-30', '2026-12-01']);
+
+    // Now simulate offline failure on subsequent reload: cached timetable must remain active
+    (prayerApi as any).getTimings.mockReturnValue(throwError(() => ({ code: 'offline', message: 'Offline', status: 0, retryable: true })));
+    service.loadTodayTimings();
+
+    expect(service.timetable()?.date).toBe('2026-11-28');
+    expect(service.upcomingDays().length).toBe(3);
+
+    vi.useRealTimers();
   });
 });

@@ -38,26 +38,38 @@ check('WaqtAlarmReceiver implements deep-sleep screen wakeup, full-screen intent
 });
 
 // 2. WaqtBootReceiver.java checks
-check('WaqtBootReceiver exists and handles boot actions', () => {
+check('WaqtBootReceiver exists and handles boot, time/timezone, and exact-alarm permission changes', () => {
   const bootPath = path.resolve('android/app/src/main/java/com/alquran/mobile/WaqtBootReceiver.java');
   assert(fs.existsSync(bootPath), 'WaqtBootReceiver.java does not exist');
   const content = fs.readFileSync(bootPath, 'utf8');
 
   assert(content.includes('ACTION_BOOT_COMPLETED'), 'Missing ACTION_BOOT_COMPLETED');
+  assert(content.includes('ACTION_LOCKED_BOOT_COMPLETED'), 'Missing ACTION_LOCKED_BOOT_COMPLETED');
+  assert(content.includes('ACTION_TIME_CHANGED'), 'Missing ACTION_TIME_CHANGED');
+  assert(content.includes('ACTION_TIMEZONE_CHANGED'), 'Missing ACTION_TIMEZONE_CHANGED');
   assert(content.includes('QUICKBOOT_POWERON'), 'Missing QUICKBOOT_POWERON');
   assert(content.includes('restoreAlarms'), 'Missing restoreAlarms call');
+  assert(content.includes('WaqtReplenishWorker.ensureScheduled'), 'Missing WorkManager ensureScheduled call');
 });
 
-// 3. WaqtAlarmScheduler.java checks
-check('WaqtAlarmScheduler uses AlarmManager.setAlarmClock & self-healing auto-replenish engine', () => {
+// 3. WaqtAlarmScheduler & PrayerTimeCalculator & WaqtReplenishWorker checks
+check('WaqtAlarmScheduler uses setAlarmClock, DeviceProtectedStorage, FLAG_NO_CREATE healing & on-device PrayerTimeCalculator', () => {
   const schedPath = path.resolve('android/app/src/main/java/com/alquran/mobile/WaqtAlarmScheduler.java');
+  const calcPath = path.resolve('android/app/src/main/java/com/alquran/mobile/PrayerTimeCalculator.java');
+  const workerPath = path.resolve('android/app/src/main/java/com/alquran/mobile/WaqtReplenishWorker.java');
   assert(fs.existsSync(schedPath), 'WaqtAlarmScheduler.java does not exist');
-  const content = fs.readFileSync(schedPath, 'utf8');
+  assert(fs.existsSync(calcPath), 'PrayerTimeCalculator.java does not exist');
+  assert(fs.existsSync(workerPath), 'WaqtReplenishWorker.java does not exist');
 
+  const content = fs.readFileSync(schedPath, 'utf8');
   assert(content.includes('setAlarmClock'), 'Missing setAlarmClock() in scheduler');
   assert(content.includes('AlarmClockInfo'), 'Missing AlarmClockInfo in scheduler');
   assert(content.includes('setExactAndAllowWhileIdle'), 'Missing fallback to setExactAndAllowWhileIdle');
+  assert(content.includes('setAndAllowWhileIdle'), 'Missing fallback to setAndAllowWhileIdle');
   assert(content.includes('checkAndReplenishAlarms'), 'Missing self-healing checkAndReplenishAlarms engine');
+  assert(content.includes('FLAG_NO_CREATE'), 'Missing PendingIntent.FLAG_NO_CREATE OS wipe check');
+  assert(content.includes('createDeviceProtectedStorageContext'), 'Missing Direct Boot storage support');
+  assert(content.includes('PrayerTimeCalculator.calculate'), 'Missing offline astronomical PrayerTimeCalculator');
   assert(content.includes('saveAlarmsToPrefs'), 'Missing saveAlarmsToPrefs persistence');
   assert(content.includes('restoreAlarms'), 'Missing restoreAlarms implementation');
 });

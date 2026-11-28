@@ -4,6 +4,46 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
 import { Geolocation } from '@capacitor/geolocation';
 
+export interface WaqtNativeConfig {
+  latitude: number;
+  longitude: number;
+  city: string;
+  methodId: number;
+  school: number;
+  timezoneId: string;
+  isBn: boolean;
+  enabled: boolean;
+  autoPlayAdhan: boolean;
+  defaultMuted: boolean;
+  volume: number;
+  fajr: boolean;
+  sunrise: boolean;
+  dhuhr: boolean;
+  asr: boolean;
+  maghrib: boolean;
+  isha: boolean;
+}
+
+export interface WaqtNativeAlarmPayload {
+  id: number;
+  name: string;
+  time: number;
+  title: string;
+  body: string;
+}
+
+export interface WaqtNativeDayPayload {
+  date: string;
+  alarms: WaqtNativeAlarmPayload[];
+}
+
+export interface ScheduledAlarmsInfo {
+  count: number;
+  nextTriggerAtMillis: number;
+  nextWaqtName: string;
+  alarmClockArmed: boolean;
+}
+
 export interface AndroidAlarmHelperPlugin {
   isBatteryOptimizationIgnored(): Promise<{ isIgnored: boolean }>;
   requestIgnoreBatteryOptimization(): Promise<{ requested: boolean }>;
@@ -12,14 +52,15 @@ export interface AndroidAlarmHelperPlugin {
   openAppSettings(): Promise<void>;
   openAutoStartSettings(): Promise<{ opened: boolean }>;
   isExactAlarmGranted(): Promise<{ isGranted: boolean }>;
+  isAutoRevokeWhitelisted(): Promise<{ isWhitelisted: boolean }>;
+  openUnusedAppSettings(): Promise<void>;
+  canUseFullScreenIntent(): Promise<{ isGranted: boolean }>;
+  openFullScreenIntentSettings(): Promise<void>;
+  getScheduledAlarmsInfo(): Promise<ScheduledAlarmsInfo>;
   scheduleWaqtAlarms(options: {
-    alarms: Array<{
-      id: number;
-      name: string;
-      time: number;
-      title: string;
-      body: string;
-    }>;
+    alarms: WaqtNativeAlarmPayload[];
+    config?: WaqtNativeConfig;
+    days?: WaqtNativeDayPayload[];
   }): Promise<{ success: boolean; count: number }>;
   cancelWaqtAlarms(): Promise<{ success: boolean }>;
   sendImmediateTestAlarm(options: {
@@ -29,7 +70,7 @@ export interface AndroidAlarmHelperPlugin {
   }): Promise<{ success: boolean }>;
   getLaunchNotification(): Promise<{ waqtName: string }>;
   addListener(
-    eventName: 'waqtAlarmTapped',
+    eventName: 'waqtAlarmTapped' | 'waqtAlarmFired',
     listenerFunc: (data: { waqtName: string }) => void,
   ): Promise<any>;
 }
@@ -615,18 +656,94 @@ export class MobileHardwareService {
     }
   }
 
+  /**
+   * Checks whether Android 11+ "Pause app activity if unused" / permission auto-revoke is disabled.
+   */
+  async isAutoRevokeWhitelisted(): Promise<boolean> {
+    if (!this.isNativeMobile() || !this.isAndroid()) return true;
+    try {
+      const res = await AndroidAlarmHelper.isAutoRevokeWhitelisted();
+      return Boolean(res?.isWhitelisted);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Opens Android Unused App Restrictions / App Info settings so user can keep app active indefinitely.
+   */
+  async openUnusedAppSettings(): Promise<void> {
+    if (!this.isNativeMobile() || !this.isAndroid()) return;
+    try {
+      await AndroidAlarmHelper.openUnusedAppSettings();
+    } catch (err) {
+      console.warn('[MobileHardware] Failed to open unused app settings:', err);
+      void this.openAppSettings();
+    }
+  }
+
+  /**
+   * Checks whether Android 14+ full-screen intent is permitted for lockscreen alerts.
+   */
+  async canUseFullScreenIntent(): Promise<boolean> {
+    if (!this.isNativeMobile() || !this.isAndroid()) return true;
+    try {
+      const res = await AndroidAlarmHelper.canUseFullScreenIntent();
+      return Boolean(res?.isGranted);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Opens Android 14+ full-screen intent permission settings.
+   */
+  async openFullScreenIntentSettings(): Promise<void> {
+    if (!this.isNativeMobile() || !this.isAndroid()) return;
+    try {
+      await AndroidAlarmHelper.openFullScreenIntentSettings();
+    } catch (err) {
+      console.warn('[MobileHardware] Failed to open full-screen intent settings:', err);
+    }
+  }
+
+  /**
+   * Returns live scheduled alarm state from native Android AlarmManager & SharedPreferences.
+   */
+  async getScheduledAlarmsInfo(): Promise<ScheduledAlarmsInfo> {
+    if (!this.isNativeMobile() || !this.isAndroid()) {
+      return { count: 0, nextTriggerAtMillis: 0, nextWaqtName: '', alarmClockArmed: false };
+    }
+    try {
+      return await AndroidAlarmHelper.getScheduledAlarmsInfo();
+    } catch {
+      return { count: 0, nextTriggerAtMillis: 0, nextWaqtName: '', alarmClockArmed: false };
+    }
+  }
+
   private isSchedulingAlarms = false;
+  private pendingSchedulePayload: {
+    prayers: PrayerAlarmItem[];
+    config?: WaqtNativeConfig;
+    days?: WaqtNativeDayPayload[];
+  } | null = null;
 
   /**
    * Schedules precise Waqt Adhan notifications.
-   * On Android, uses native WaqtAlarmScheduler with AlarmManager.setAlarmClock()
-   * which completely bypasses Doze mode, app standby, and OEM killing, delivering alarms
-   * at the exact second even if the app has not been opened in days.
-   * Also cancels legacy Capacitor LocalNotifications to eliminate burst-on-open.
+   * Coalesces concurrent requests so a fast update (e.g. full calendar arriving after today's
+   * timings) is never dropped. Never cancels existing native alarms simply because a transient
+   * list was empty; explicit disabling uses cancelAllPrayerAlarms().
    */
-  async schedulePrayerAlarms(prayers: PrayerAlarmItem[]): Promise<void> {
+  async schedulePrayerAlarms(
+    prayers: PrayerAlarmItem[],
+    config?: WaqtNativeConfig,
+    days?: WaqtNativeDayPayload[],
+  ): Promise<void> {
     if (!this.isNativeMobile()) return;
-    if (this.isSchedulingAlarms) return;
+    if (this.isSchedulingAlarms) {
+      this.pendingSchedulePayload = { prayers, config, days };
+      return;
+    }
     this.isSchedulingAlarms = true;
 
     try {
@@ -652,15 +769,7 @@ export class MobileHardwareService {
       // Ensure we only schedule alarms at least 15 seconds into the future
       const upcoming = prayers.filter((p) => p.time.getTime() > now + 15000);
 
-      if (upcoming.length === 0) {
-        if (this.isAndroid()) {
-          await AndroidAlarmHelper.cancelWaqtAlarms().catch(() => {});
-        }
-        this.isSchedulingAlarms = false;
-        return;
-      }
-
-      // Android: Native AlarmManager.setAlarmClock()
+      // Android: Native AlarmManager.setAlarmClock() + WorkManager + on-device calculator fallback
       if (this.isAndroid()) {
         const nativeAlarms = upcoming.map((p) => ({
           id: p.id,
@@ -670,9 +779,20 @@ export class MobileHardwareService {
           body: p.bodyBn,
         }));
 
-        const result = await AndroidAlarmHelper.scheduleWaqtAlarms({ alarms: nativeAlarms });
-        console.info(`[MobileHardware] Native setAlarmClock scheduled ${result.count} Waqt alarms.`);
+        // Even when upcoming is empty (e.g., opened offline or after Isha on month end),
+        // pass config/days so native WaqtAlarmScheduler keeps future days scheduled!
+        if (nativeAlarms.length > 0 || config) {
+          const result = await AndroidAlarmHelper.scheduleWaqtAlarms({
+            alarms: nativeAlarms,
+            config,
+            days,
+          });
+          console.info(`[MobileHardware] Native setAlarmClock scheduled ${result.count} Waqt alarms.`);
+        }
       } else {
+        if (upcoming.length === 0) {
+          return;
+        }
         // iOS / Non-Android fallback via Capacitor LocalNotifications
         const notifications = upcoming.map((p) => ({
           id: p.id,
@@ -697,6 +817,11 @@ export class MobileHardwareService {
       console.warn('[MobileHardware] Error scheduling prayer alarms:', err);
     } finally {
       this.isSchedulingAlarms = false;
+      if (this.pendingSchedulePayload) {
+        const next = this.pendingSchedulePayload;
+        this.pendingSchedulePayload = null;
+        void this.schedulePrayerAlarms(next.prayers, next.config, next.days);
+      }
     }
   }
 

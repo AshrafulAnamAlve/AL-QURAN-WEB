@@ -9,6 +9,9 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AndroidAlarmHelperPlugin.class);
         super.onCreate(savedInstanceState);
+        WaqtAlarmReceiver.ensureNotificationChannel(this);
+        WaqtAlarmScheduler.checkAndReplenishAlarms(this);
+        WaqtReplenishWorker.ensureScheduled(this);
         handleIntent(getIntent());
     }
 

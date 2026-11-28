@@ -173,4 +173,23 @@ describe('PrayerNotificationService', () => {
 
     vi.useRealTimers();
   });
+
+  it('includes local date key logic in checkPrayerTimes without UTC rollover mismatch', () => {
+    const table = {
+      date: '2026-11-28',
+      readableDate: '28 Nov 2026',
+      hijri: null,
+      location: { latitude: 23.81, longitude: 90.41, timezone: 'Asia/Dhaka' },
+      method: { id: 1, name: 'Karachi', school: 'Hanafi' },
+      times: [
+        { ...mockPrayer, at: new Date().toISOString() },
+      ],
+      notice: '',
+    };
+    vi.spyOn(prayerTimes, 'timetable').mockReturnValue(table);
+    const notifySpy = vi.spyOn(service, 'sendDesktopNotification').mockReturnValue(null);
+
+    (service as unknown as { checkPrayerTimes: () => void }).checkPrayerTimes();
+    expect(notifySpy).toHaveBeenCalled();
+  });
 });
